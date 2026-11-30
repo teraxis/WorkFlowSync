@@ -91,9 +91,11 @@ public sealed class LoopRunner
     {
         _log.Info($"loop start  config={_configPath}");
         using var watchers = WatchEnabled ? new WatchSet(_log, _selfWrites, QueueOptions) : null;
+        var consecutiveFailures = 0;
         while (!ct.IsCancellationRequested)
         {
             SyncConfig? cfg = null;
+            var passFailed = false;
             try
             {
                 cfg = SyncConfig.Load(_configPath);
@@ -203,6 +205,7 @@ public sealed class LoopRunner
                         if (watchers.ActiveWatchers != before)
                             _log.Info($"loop: watching {watchers.ActiveWatchers} folder(s) for changes");
                     }
+                    consecutiveFailures = 0;
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -211,12 +214,14 @@ public sealed class LoopRunner
             }
             catch (Exception ex)
             {
+                passFailed = true;
+                consecutiveFailures++;
                 _log.Error($"loop: pass failed: {ex.GetType().Name}: {ex.Message}");
             }
 
             if (MaxPasses is { } max && PassesRun >= max) break;
 
-            var delay = NextDelay(cfg);
+            var delay = passFailed ? FailureBackoff(consecutiveFailures) : NextDelay(cfg);
             _log.Info($"loop: next pass in {delay.TotalMinutes:0.#} min" +
                       (watchers is { ActiveWatchers: > 0 } ? ", or sooner if something changes" : ""));
             try
@@ -241,6 +246,14 @@ public sealed class LoopRunner
         return cfg.Pairs
             .Where(p => p.Enabled && (!_nextDue.TryGetValue(p.Name, out var at) || at <= now))
             .ToList();
+    }
+
+    /// <summary>Exponential backoff (30s..5 min) after an unhandled pass failure so the loop never spins at 0 min.</summary>
+    private TimeSpan FailureBackoff(int consecutiveFailures)
+    {
+        var seconds = Math.Min(300, 30 * (1 << Math.Min(Math.Max(0, consecutiveFailures - 1), 4)));
+        var backoff = TimeSpan.FromSeconds(seconds);
+        return IntervalOverride is { } ov && ov < backoff ? ov : backoff;
     }
 
     /// <summary>How long to wait: until the earliest deadline, never longer than the shortest interval.</summary>

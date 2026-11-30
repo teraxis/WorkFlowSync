@@ -77,7 +77,12 @@ public sealed class FileSyncLog : ISyncLog, IDisposable
                 {
                     _writer?.Dispose();
                     Directory.CreateDirectory(_dir);
-                    _writer = new StreamWriter(Path.Combine(_dir, $"wfs-{date}.log"), append: true, new UTF8Encoding(false)) { AutoFlush = true };
+                    var stream = new FileStream(
+                        Path.Combine(_dir, $"wfs-{date}.log"),
+                        FileMode.Append,
+                        FileAccess.Write,
+                        FileShare.ReadWrite | FileShare.Delete);
+                    _writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
                     _writerDate = date;
                 }
                 _writer.WriteLine(line);

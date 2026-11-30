@@ -608,6 +608,38 @@ public sealed class StateStore : IDisposable
         SetMeta($"repair_required:{pair}", "0");
     }
 
+    /// <summary>Updates copied_mtime only for Active entries of a pair after target relocation.</summary>
+    public int UpdateCopiedMtime(string pair, IEnumerable<(string RelativePath, DateTimeOffset CopiedMtimeUtc)> updates,
+        Action<int>? onProgress = null)
+    {
+        using var tx = _conn.BeginTransaction();
+        using var cmd = _conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE entries
+            SET copied_mtime = $mtime
+            WHERE pair = $pair AND path = $path AND status = 0;
+            """;
+        var pPair = cmd.Parameters.Add("$pair", SqliteType.Text);
+        var pPath = cmd.Parameters.Add("$path", SqliteType.Text);
+        var pMtime = cmd.Parameters.Add("$mtime", SqliteType.Integer);
+        pPair.Value = pair;
+
+        var updated = 0;
+        var processed = 0;
+        foreach (var (relativePath, copiedMtimeUtc) in updates)
+        {
+            pPath.Value = relativePath;
+            pMtime.Value = ToUnixMs(copiedMtimeUtc);
+            updated += cmd.ExecuteNonQuery();
+            if (++processed % 500 == 0)
+                onProgress?.Invoke(processed);
+        }
+        tx.Commit();
+        onProgress?.Invoke(processed);
+        return updated;
+    }
+
     public long FileSizeBytes => File.Exists(Path) ? new FileInfo(Path).Length : 0;
 
     // ------------------------------------------------------------------ helpers

@@ -131,4 +131,36 @@ public sealed class ResidentModeTests : IDisposable
         Assert.DoesNotContain("/RL", args);
         Assert.Contains("/MO 1 ", Autostart.BuildSchtasksCreateArgs("c.json", 0, "x.exe"));
     }
+
+    [Fact]
+    public void FileSyncLog_allows_concurrent_writers_to_same_daily_log()
+    {
+        var dir = Path.Combine(_root, "shared-logs");
+        using (var first = new FileSyncLog(dir))
+        using (var second = new FileSyncLog(dir))
+        {
+            first.Info("line-from-loop");
+            second.Info("line-from-repair");
+        }
+
+        var logFile = Path.Combine(dir, $"wfs-{DateTime.Now:yyyy-MM-dd}.log");
+        var content = File.ReadAllText(logFile);
+        Assert.Contains("line-from-loop", content);
+        Assert.Contains("line-from-repair", content);
+    }
+
+    [Fact]
+    public async Task Loop_backs_off_after_unhandled_pass_error()
+    {
+        var configPath = Path.Combine(_root, "broken-config.json");
+        File.WriteAllText(configPath, "{ invalid json");
+        var log = new MemorySyncLog();
+        var loop = new LoopRunner(configPath, log) { WatchEnabled = false };
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+        await loop.RunAsync(cts.Token);
+
+        Assert.Contains(log.Lines, l => l.Level == LogLevel.Error && l.Message.Contains("loop: pass failed:"));
+        Assert.Contains(log.Lines, l => l.Message.Contains("next pass in 0,5 min") || l.Message.Contains("next pass in 0.5 min"));
+    }
 }

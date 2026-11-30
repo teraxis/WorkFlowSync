@@ -149,4 +149,45 @@ public sealed class RepairRunner
             throw;
         }
     }
+
+    public TargetRebind.Plan PrepareTargetRebind(IProgress<RepairProgress>? progress = null)
+    {
+        _log.Info($"[{_pair.Name}] target rebind start phase=plan");
+        try
+        {
+            using var gate = PassLock.TryAcquire(_configPath, _pair.Name);
+            if (!gate.Acquired) throw new IOException("Another pass is running for this pair");
+            using var store = new StateStore(_statePath, readOnly: true);
+            var plan = TargetRebind.Prepare(_pair, _config, store, progress);
+            _log.Info($"[{_pair.Name}] target rebind plan rebind={plan.RebindFiles} matched={plan.AlreadyMatched} size_mismatch={plan.SizeMismatches} missing={plan.MissingOnTarget} skipped_non_active={plan.SkippedNonActive}");
+            return plan;
+        }
+        catch (Exception ex)
+        {
+            _log.Error($"[{_pair.Name}] target rebind ERROR {ex}");
+            throw;
+        }
+    }
+
+    public int ApplyTargetRebind(TargetRebind.Plan plan, IProgress<RepairProgress>? progress = null)
+    {
+        _log.Info($"[{_pair.Name}] target rebind start phase=apply actions={plan.ActionCount}");
+        try
+        {
+            if (_pair.Enabled) throw new InvalidOperationException("Pause the pair before rebinding target timestamps");
+            if (!string.Equals(plan.Pair, _pair.Name, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Target rebind plan belongs to another pair");
+            using var gate = PassLock.TryAcquire(_configPath, _pair.Name);
+            if (!gate.Acquired) throw new IOException("Another pass is running for this pair");
+            using var store = new StateStore(_statePath);
+            var updated = TargetRebind.Execute(plan, store, progress);
+            _log.Info($"[{_pair.Name}] target rebind done updated={updated} size_mismatch={plan.SizeMismatches} missing={plan.MissingOnTarget}");
+            return updated;
+        }
+        catch (Exception ex)
+        {
+            _log.Error($"[{_pair.Name}] target rebind ERROR {ex}");
+            throw;
+        }
+    }
 }

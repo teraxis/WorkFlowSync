@@ -721,4 +721,76 @@ public sealed class PathShortenerTests
         Assert.Equal(1, result.Shortened);
         Assert.Contains(log.Lines, line => line.Message.Contains("shorten") && line.Message.Contains(sourcePath));
     }
+
+    [Fact]
+    public void MapEntries_GoogleDocExportWithLegacyStateRow_DoesNotSelfCollide()
+    {
+        var now = DateTimeOffset.UtcNow;
+        const string gdoc = "260407_ЄСІКС_Лист на ЛЗІ - ТВ на базові сервіси_ДРАФТ.gdoc";
+        const string docx = "260407_ЄСІКС_Лист на ЛЗІ - ТВ на базові сервіси_ДРАФТ.docx";
+
+        var source = new Dictionary<string, ScanEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [gdoc] = new() { RelativePath = gdoc, Kind = EntryKind.File, Size = 231, MtimeUtc = now }
+        };
+        var target = new Dictionary<string, ScanEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [docx] = new() { RelativePath = docx, Kind = EntryKind.File, Size = 12000, MtimeUtc = now }
+        };
+        var state = new Dictionary<string, StateEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [docx] = new()
+            {
+                PairName = "pair",
+                RelativePath = docx,
+                TargetPath = docx,
+                RemoteId = null,
+                Kind = EntryKind.File,
+                FirstSeenUtc = now,
+                LastSeenUtc = now,
+                SourceSize = 231,
+                SourceMtimeUtc = now,
+                CopiedSize = 12000,
+                CopiedMtimeUtc = now,
+            }
+        };
+
+        var planner = new SyncPlanner("pair", now, false,
+            googleDocExport: WorkFlowSync.Core.Config.GoogleDocExportMode.Office,
+            targetRoot: TargetRoot, shortenLongPaths: false, maxPathLength: 240);
+        var plan = planner.Plan(source, target, state);
+
+        Assert.Equal(0, plan.Stats.New);
+        Assert.Equal(1, plan.Stats.Unchanged);
+        Assert.Empty(plan.Actions);
+    }
+
+    [Fact]
+    public void MapEntries_WhenDisabledWithState_DoesNotRejectLongNewFile()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var existing = "Short.txt";
+        var longNew = "Folder\\" + new string('L', 180) + ".docx";
+        var source = new Dictionary<string, ScanEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [existing] = new() { RelativePath = existing, Kind = EntryKind.File, Size = 10, MtimeUtc = now },
+            [longNew] = new() { RelativePath = longNew, Kind = EntryKind.File, Size = 20, MtimeUtc = now }
+        };
+        var state = new Dictionary<string, StateEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [existing] = new()
+            {
+                PairName = "pair",
+                RelativePath = existing,
+                TargetPath = existing,
+                Kind = EntryKind.File,
+                FirstSeenUtc = now,
+                LastSeenUtc = now,
+            }
+        };
+
+        var mapped = PathShortener.MapEntries(source, TargetRoot, enabled: false, maxPathLength: 120, state, null, out _);
+
+        Assert.True(mapped.ContainsKey(longNew));
+    }
 }

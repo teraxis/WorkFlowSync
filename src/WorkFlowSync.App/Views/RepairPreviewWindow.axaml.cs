@@ -9,9 +9,29 @@ namespace WorkFlowSync.App.Views;
 public partial class RepairPreviewWindow : Window
 {
     private TargetRepair.Plan? _plan;
+    private TargetRebind.Plan? _rebindPlan;
     private bool _isLegacyRecovery;
 
     public RepairPreviewWindow() => InitializeComponent();
+
+    public static Task<bool> ShowAsync(Window owner, TargetRebind.Plan plan)
+    {
+        var window = new RepairPreviewWindow { _rebindPlan = plan };
+        window.Title = I18n.T("troubleshoot.rebind_preview_title");
+        window.HintText.Text = I18n.T("troubleshoot.rebind_preview_hint");
+        window.ExportButton.Content = I18n.T("troubleshoot.export");
+        window.CancelButton.Content = I18n.T("common.cancel");
+        window.ApplyButton.Content = I18n.T("troubleshoot.apply_rebind");
+        window.DuplicateCleanupCheck.IsVisible = false;
+        window.ApplyButton.IsEnabled = plan.ActionCount > 0;
+        static string Gb(long bytes) => (bytes / 1_000_000_000d).ToString("N2");
+        window.SummaryText.Text = I18n.T("troubleshoot.rebind_preview_summary",
+            plan.RebindFiles, Gb(plan.RebindBytes), plan.AlreadyMatched,
+            plan.SizeMismatches, plan.MissingOnTarget, plan.SkippedNonActive);
+        window.RowsText.Text = string.Join(Environment.NewLine, plan.Rows.Take(100)
+            .Select(r => $"{r.Action}: {r.Path} ({r.RecordedMtimeUtc:u} → {r.TargetMtimeUtc:u}) {r.Detail}"));
+        return window.ShowDialog<bool>(owner);
+    }
 
     public static Task<bool> ShowAsync(Window owner, TargetRepair.Plan plan, bool isLegacyRecovery = false)
     {
@@ -72,14 +92,18 @@ public partial class RepairPreviewWindow : Window
 
     private async void OnExport(object? sender, RoutedEventArgs e)
     {
-        if (_plan is null) return;
+        if (_plan is null && _rebindPlan is null) return;
+        var prefix = _rebindPlan is not null ? "rebind" : "repair";
         var file = await StorageProvider.SaveFilePickerAsync(new()
         {
-            SuggestedFileName = $"repair-{DateTime.Now:yyyyMMdd-HHmmss}.csv",
+            SuggestedFileName = $"{prefix}-{DateTime.Now:yyyyMMdd-HHmmss}.csv",
             FileTypeChoices = new[] { new Avalonia.Platform.Storage.FilePickerFileType("CSV") { Patterns = new[] { "*.csv" } } },
         });
         if (file?.TryGetLocalPath() is { } path)
-            TargetRepair.WriteCsv(_plan, path);
+        {
+            if (_rebindPlan is not null) TargetRebind.WriteCsv(_rebindPlan, path);
+            else if (_plan is not null) TargetRepair.WriteCsv(_plan, path);
+        }
     }
 
     private void OnCancel(object? sender, RoutedEventArgs e) => Close(false);

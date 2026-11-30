@@ -176,7 +176,38 @@ internal static class Program
             return 2;
         }
         var pair = cfg.Pairs.SingleOrDefault(p => p.Name.Equals(opts.PairName, StringComparison.OrdinalIgnoreCase));
-        if (pair is null || pair.Mode != SyncMode.Mirror || !pair.ShortenLongPaths)
+        if (pair is null)
+        {
+            Console.Error.WriteLine($"pair not found: {opts.PairName}");
+            return 2;
+        }
+        if (opts.RebindTarget)
+        {
+            if (!opts.DryRun && pair.Enabled)
+            {
+                Console.Error.WriteLine("pause the pair before rebinding target timestamps");
+                return 2;
+            }
+            var rebindConfigDir = Path.GetDirectoryName(Path.GetFullPath(opts.ConfigPath))!;
+            var rebindStatePath = Path.IsPathRooted(cfg.StatePath) ? cfg.StatePath : Path.Combine(rebindConfigDir, cfg.StatePath);
+            var rebindLogPath = Path.IsPathRooted(cfg.LogPath) ? cfg.LogPath : Path.Combine(rebindConfigDir, cfg.LogPath);
+            using var rebindLog = new FileSyncLog(rebindLogPath, keepDays: cfg.LogKeepDays);
+            var rebindRunner = new RepairRunner(pair, cfg, opts.ConfigPath, rebindStatePath, rebindLog);
+            using var rebindPlan = rebindRunner.PrepareTargetRebind();
+            if (opts.ReportPath is not null)
+            {
+                TargetRebind.WriteCsv(rebindPlan, opts.ReportPath);
+                Console.WriteLine($"rebind report: {Path.GetFullPath(opts.ReportPath)}");
+            }
+            Console.WriteLine($"rebind plan: rebind={rebindPlan.RebindFiles} matched={rebindPlan.AlreadyMatched} size_mismatch={rebindPlan.SizeMismatches} missing={rebindPlan.MissingOnTarget} skipped_non_active={rebindPlan.SkippedNonActive}");
+            if (!opts.DryRun)
+            {
+                var updated = rebindRunner.ApplyTargetRebind(rebindPlan);
+                Console.WriteLine($"rebind applied: updated={updated}");
+            }
+            return rebindPlan.SizeMismatches == 0 ? 0 : 1;
+        }
+        if (pair.Mode != SyncMode.Mirror || !pair.ShortenLongPaths)
         {
             Console.Error.WriteLine("repair requires an existing mirror pair with path shortening enabled");
             return 2;
@@ -533,6 +564,7 @@ internal static class Program
               wfs task on|off|status [--config <path>]        Task Scheduler task running `sync --once` every <interval>
               wfs repair --pair <name> --dry-run [--report <csv>] [--recycle-duplicates]
               wfs repair --pair <name> [--report <csv>] [--recycle-duplicates]  (pair must be paused)
+              wfs repair --pair <name> --rebind-target [--dry-run] [--report <csv>]  (rebind copied_mtime after moving target)
               wfs version
 
             options:
@@ -548,6 +580,7 @@ internal static class Program
               --watch <sec>     probe: listen for change notifications for this many seconds
               --report <path>   repair: write CSV report here
               --recycle-duplicates  repair: also move verified duplicate files and empty folders to Recycle Bin
+              --rebind-target       repair: update recorded copied_mtime for Active files whose size matches target
 
             exit codes: 0 ok, 1 error, 2 usage/config, 3 not implemented, 4 another pass is running
             """);
@@ -569,6 +602,7 @@ internal static class Program
                 case "--loop": o.Loop = true; break;
                 case "--dry-run": o.DryRun = true; break;
                 case "--recycle-duplicates": o.RecycleDuplicates = true; break;
+                case "--rebind-target": o.RebindTarget = true; break;
                 case "--backfill": o.Backfill = true; break;
                 case "--verbose": o.Verbose = true; break;
                 case "--tray": o.Tray = true; break;
@@ -608,6 +642,7 @@ internal static class Program
         public bool Loop { get; set; }
         public bool DryRun { get; set; }
         public bool RecycleDuplicates { get; set; }
+        public bool RebindTarget { get; set; }
         public bool Backfill { get; set; }
         public bool Verbose { get; set; }
         public bool Tray { get; set; }

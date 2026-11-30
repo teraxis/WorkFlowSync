@@ -125,7 +125,7 @@ public partial class MainWindow : Window
             var logPath = Vm.LogFullPath;
             Action<string> appendLog = Vm.Run.AppendLog;
             log = new FileSyncLog(logPath, (_, line) => appendLog(line), keepDays: Vm.LogKeepDays);
-            log.Info($"[{pair.Name}] troubleshoot start was_enabled={wasEnabled} paths={options.RepairPaths} legacy={options.RecoverLegacyHashes} audit={options.AuditMissing} restore={options.RestoreMissing}");
+            log.Info($"[{pair.Name}] troubleshoot start was_enabled={wasEnabled} rebind={options.RebindTarget} paths={options.RepairPaths} legacy={options.RecoverLegacyHashes} audit={options.AuditMissing} restore={options.RestoreMissing}");
             if (wasEnabled)
             {
                 pair.Enabled = false;
@@ -150,6 +150,29 @@ public partial class MainWindow : Window
             var model = pair.ToModel();
             var config = Vm.ToConfig();
             var runner = new RepairRunner(model, config, configPath, statePath, log);
+
+            if (options.RebindTarget)
+            {
+                progressWindow = new RepairProgressWindow();
+                var scanWindow = progressWindow;
+                var scanProgress = new Progress<RepairProgress>(p => Dispatcher.UIThread.Post(() => scanWindow.Update(p)));
+                progressWindow.Show(this);
+                using var rebindPlan = await Task.Run(() => runner.PrepareTargetRebind(scanProgress));
+                progressWindow.Close();
+                progressWindow = null;
+                Vm.StatusText = I18n.T("troubleshoot.rebind_preview_ready", rebindPlan.RebindFiles, rebindPlan.SizeMismatches);
+                Vm.StatusIsError = false;
+                if (await RepairPreviewWindow.ShowAsync(this, rebindPlan) && rebindPlan.ActionCount > 0)
+                {
+                    progressWindow = new RepairProgressWindow();
+                    var applyWindow = progressWindow;
+                    var applyProgress = new Progress<RepairProgress>(p => Dispatcher.UIThread.Post(() => applyWindow.Update(p)));
+                    progressWindow.Show(this);
+                    await Task.Run(() => runner.ApplyTargetRebind(rebindPlan, applyProgress));
+                    progressWindow.Close();
+                    progressWindow = null;
+                }
+            }
 
             if (options.RepairPaths)
             {

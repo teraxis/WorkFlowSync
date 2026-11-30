@@ -245,7 +245,7 @@ public static class PathShortener
                             nextDirectoryOrdinal[collision] = ordinal + 1;
                             break;
                         }
-                        catch (InvalidOperationException) { }
+                        catch (InvalidOperationException) { break; }
                     }
                     if (mappedDirOwners.ContainsKey(dirMap[dir]))
                         throw new InvalidOperationException(
@@ -268,10 +268,13 @@ public static class PathShortener
             .ThenBy(kvp => kvp.Key, StringComparer.OrdinalIgnoreCase)
             .ThenBy(kvp => kvp.Key, StringComparer.Ordinal);
         var nextFileOrdinal = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        bool OccupiedByOther(string targetPath, string sourcePath) =>
+        bool OccupiedByOther(string targetPath, string sourcePath, string mappedInputPath) =>
             result.ContainsKey(targetPath) ||
             (pinnedTargets.TryGetValue(targetPath, out var owner) &&
-             !owner.Equals(sourcePath, StringComparison.OrdinalIgnoreCase));
+             !owner.Equals(sourcePath, StringComparison.OrdinalIgnoreCase) &&
+             !(existingTargetToSourceMap != null &&
+               existingTargetToSourceMap.ContainsKey(mappedInputPath) &&
+               owner.Equals(mappedInputPath, StringComparison.OrdinalIgnoreCase)));
 
         foreach (var (path, entry) in ordered)
         {
@@ -289,10 +292,14 @@ public static class PathShortener
             try
             {
 
-                // 1. Check if state already has a recorded mapping for this source path
-                if (stateRemoteToTarget.TryGetValue(originalSourcePath, out var previouslyMapped))
+                // 1. Check if state already has a recorded mapping for this source path (or for its
+                //    pre-mapped export path such as .gdoc -> .docx on legacy rows with RemoteId == null).
+                var hasPinnedMapping = stateRemoteToTarget.TryGetValue(originalSourcePath, out var previouslyMapped) ||
+                    (existingTargetToSourceMap != null && existingTargetToSourceMap.ContainsKey(path) &&
+                     stateRemoteToTarget.TryGetValue(path, out previouslyMapped));
+                if (hasPinnedMapping)
                 {
-                    targetRel = previouslyMapped;
+                    targetRel = previouslyMapped!;
                 }
                 else if (entry.Kind == EntryKind.Directory)
                 {
@@ -313,8 +320,8 @@ public static class PathShortener
                     targetRel = enabled ? MapFile(targetRoot, candidate, originalSourcePath, maxPathLength) : candidate;
                 }
 
-                if (OccupiedByOther(targetRel, originalSourcePath) && entry.Kind == EntryKind.File && enabled &&
-                    !stateRemoteToTarget.ContainsKey(originalSourcePath))
+                if (OccupiedByOther(targetRel, originalSourcePath, path) && entry.Kind == EntryKind.File && enabled &&
+                    !hasPinnedMapping)
                 {
                     var parent = Path.GetDirectoryName(targetRel) ?? "";
                     var candidate = string.IsNullOrEmpty(parent)
@@ -324,7 +331,7 @@ public static class PathShortener
                     {
                         var alternative = MapFile(targetRoot, candidate, originalSourcePath, maxPathLength,
                             ordinal);
-                        if (!OccupiedByOther(alternative, originalSourcePath))
+                        if (!OccupiedByOther(alternative, originalSourcePath, path))
                         {
                             targetRel = alternative;
                             nextFileOrdinal[MapFile(targetRoot, candidate, originalSourcePath, maxPathLength)] = ordinal + 1;
@@ -332,14 +339,14 @@ public static class PathShortener
                         }
                     }
                 }
-                if (OccupiedByOther(targetRel, originalSourcePath))
+                if (OccupiedByOther(targetRel, originalSourcePath, path))
                 {
                     var otherSource = targetToSourceMap.GetValueOrDefault(targetRel) ??
                         pinnedTargets.GetValueOrDefault(targetRel) ?? result[targetRel].RelativePath;
                     throw new InvalidOperationException(
                         $"Path shortening collision: {otherSource} and {originalSourcePath} -> {targetRel}");
                 }
-                if (!stateRemoteToTarget.ContainsKey(originalSourcePath) &&
+                if (enabled && !hasPinnedMapping &&
                     (Path.Combine(targetRoot, targetRel).Length > maxPathLength ||
                     targetRel.Split('\\', '/').Any(s => s.EndsWith(' ') || s.EndsWith('.')))
                     )
