@@ -50,10 +50,10 @@ public static class TargetRepair
             w.Row.Action is "move" or "move-retained" or "move-target-only")
             .Sum(w => w.State.CopiedSize ?? 0);
         public int RecycleFiles => Work.Count(w => w.State.Kind == EntryKind.File &&
-            w.Row.Action is "recycle-duplicate" or "recycle-duplicate-state" or "recycle-duplicate-untracked") +
+            w.Row.Action is "recycle-duplicate" or "recycle-duplicate-state" or "recycle-duplicate-untracked" or "recycle-duplicate-retained") +
             Rows.Count(r => r.Action == "recycle-cloud-duplicate");
         public long RecycleBytes => Work.Where(w => w.State.Kind == EntryKind.File &&
-            w.Row.Action is "recycle-duplicate" or "recycle-duplicate-state" or "recycle-duplicate-untracked")
+            w.Row.Action is "recycle-duplicate" or "recycle-duplicate-state" or "recycle-duplicate-untracked" or "recycle-duplicate-retained")
             .Sum(w => w.State.CopiedSize ?? 0);
 
         public void Dispose()
@@ -125,6 +125,10 @@ public static class TargetRepair
             SourceFileCount = source.Values.Count(e => e.Kind == EntryKind.File),
             SourceEntryCount = source.Count
         };
+        bool NeedsShortening(string path) => Path.Combine(targetRoot, path).Length > limit ||
+            PathShortener.HasInvalidOrLongSegment(path) ||
+            path.Split('\\', '/').Any(segment => segment.EndsWith('.'));
+
         var canonical = PathShortener.MapEntries(source, targetRoot, true, limit, null, null,
             out var mappedToSource, (path, detail) => plan.Rows.Add(new Row(path, "", "conflict", detail)));
         plan.MappingFailures = plan.Rows.Count;
@@ -161,9 +165,6 @@ public static class TargetRepair
             tracked.Add(c);
         }
 
-        bool NeedsShortening(string path) => Path.Combine(targetRoot, path).Length > limit ||
-            PathShortener.HasInvalidOrLongSegment(path) ||
-            path.Split('\\', '/').Any(segment => segment.EndsWith('.'));
         var targetOnlyFiles = target.Where(kvp => kvp.Value.Kind == EntryKind.File &&
                 !tracked.Contains(kvp.Key) && NeedsShortening(kvp.Key))
             .ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.OrdinalIgnoreCase);
@@ -192,8 +193,15 @@ public static class TargetRepair
             path => path, StringComparer.OrdinalIgnoreCase);
 
         var plannedDestinations = new Dictionary<string, StateEntry>(StringComparer.OrdinalIgnoreCase);
+        var plannedBySource = new Dictionary<string, (string Destination, StateEntry Entry)>(StringComparer.OrdinalIgnoreCase);
+        var activeBySource = new Dictionary<string, StateEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (var e in state.Values)
+        {
+            if (e.Kind == EntryKind.File && e.Status == EntryStatus.Active)
+                activeBySource.TryAdd(e.RemoteId ?? e.RelativePath, e);
+        }
         var processed = 0;
-        foreach (var entry in state.Values.OrderBy(e => e.Kind == EntryKind.Directory ? 1 : 0)
+        foreach (var entry in state.Values.OrderBy(e => e.Kind == EntryKind.Directory ? 2 : e.Status == EntryStatus.Active ? 0 : 1)
                      .ThenBy(e => e.RelativePath, StringComparer.OrdinalIgnoreCase))
         {
             if (++processed % 5000 == 0)
@@ -227,16 +235,58 @@ public static class TargetRepair
                     (canonicalSource is not null &&
                      !canonicalSource.Equals(sourcePath, StringComparison.OrdinalIgnoreCase)) ||
                     state.ContainsKey(retainedDestination);
-                if (destinationBlocked)
-                {
-                    plan.Rows.Add(new Row(oldPath, retainedDestination, "conflict", "Retained destination is occupied or reserved"));
-                    continue;
-                }
                 var verification = entry with
                 {
                     CopiedSize = retainedOld.Size,
                     CopiedMtimeUtc = retainedOld.MtimeUtc
                 };
+                if (destinationBlocked)
+                {
+                    var activeOwner = plannedDestinations.GetValueOrDefault(retainedDestination);
+                    var activeDestPath = retainedDestination;
+                    if (activeOwner is null && plannedBySource.TryGetValue(sourcePath, out var plannedTwin))
+                    {
+                        activeOwner = plannedTwin.Entry;
+                        activeDestPath = plannedTwin.Destination;
+                    }
+                    if (activeOwner is null && state.TryGetValue(retainedDestination, out var existingDest))
+                        activeOwner = existingDest;
+                    if (activeOwner is null && hasCanonical && activeBySource.TryGetValue(sourcePath, out var activeTwin) &&
+                        string.Equals(activeTwin.TargetPath ?? activeTwin.RelativePath, retainedDestination, StringComparison.OrdinalIgnoreCase))
+                        activeOwner = activeTwin;
+
+                    var isSameSourceActiveTwin = activeOwner is not null &&
+                        activeOwner.Status == EntryStatus.Active &&
+                        string.Equals(activeOwner.RemoteId ?? activeOwner.RelativePath, sourcePath, StringComparison.OrdinalIgnoreCase) &&
+                        activeOwner.CopiedSize == retainedOld.Size &&
+                        (plannedDestinations.ContainsKey(activeDestPath) || target.ContainsKey(activeDestPath));
+
+                    if (isSameSourceActiveTwin)
+                    {
+                        var dupRow = new Row(oldPath, activeDestPath, "recycle-duplicate-retained", "duplicate of canonical active copy");
+                        plan.Rows.Add(dupRow);
+                        plan.Work.Add((dupRow, sourcePath, verification));
+                        continue;
+                    }
+
+                    if (TryFindUniqueShortPath(targetRoot, retainedDestination, limit,
+                            candidate => target.ContainsKey(candidate) ||
+                                         plannedDestinations.ContainsKey(candidate) ||
+                                         state.ContainsKey(candidate) ||
+                                         mappedToSource.ContainsKey(candidate),
+                            out var uniqueRetained))
+                    {
+                        var uniqueRow = new Row(oldPath, uniqueRetained, "move-retained", "preserve recorded copy");
+                        plan.Rows.Add(uniqueRow);
+                        plan.Work.Add((uniqueRow, sourcePath, verification));
+                        plannedDestinations[uniqueRetained] = entry;
+                        tracked.Add(uniqueRetained);
+                        continue;
+                    }
+
+                    plan.Rows.Add(new Row(oldPath, retainedDestination, "conflict", "Retained destination is occupied or reserved"));
+                    continue;
+                }
                 var retainedRow = new Row(oldPath, retainedDestination, "move-retained", "preserve recorded copy");
                 plan.Rows.Add(retainedRow);
                 plan.Work.Add((retainedRow, sourcePath, verification));
@@ -285,8 +335,22 @@ public static class TargetRepair
                 string.Equals(destinationOwner.RemoteId ?? destinationOwner.RelativePath, sourcePath, StringComparison.OrdinalIgnoreCase);
             if (destinationOwner is not null && !sameOwner)
             {
-                action = "conflict";
-                detail = "Canonical destination belongs to another source";
+                if (entry.Kind == EntryKind.File && observedOld is not null && Matches(observedOld, entry) &&
+                    TryFindUniqueShortPath(targetRoot, newPath, limit,
+                        candidate => target.ContainsKey(candidate) ||
+                                     plannedDestinations.ContainsKey(candidate) ||
+                                     state.ContainsKey(candidate) ||
+                                     mappedToSource.ContainsKey(candidate),
+                        out var resolvedPath))
+                {
+                    newPath = resolvedPath;
+                    action = "move";
+                }
+                else
+                {
+                    action = "conflict";
+                    detail = "Canonical destination belongs to another source";
+                }
             }
             else if (entry.Kind == EntryKind.Directory)
             {
@@ -324,7 +388,11 @@ public static class TargetRepair
                 "recycle-duplicate-state" or "drop-stale-state" or "drop-duplicate-directory-state")
                 plan.Work.Add((row, sourcePath, entry));
             if (action is "move" or "recycle-duplicate" or "adopt-existing" or "map-directory")
+            {
                 plannedDestinations[newPath] = entry;
+                if (entry.Kind == EntryKind.File && entry.Status == EntryStatus.Active)
+                    plannedBySource[sourcePath] = (newPath, entry);
+            }
             if (observedNew is not null && action is ("recycle-duplicate" or "adopt-existing"))
                 tracked.Add(newPath);
         }
@@ -431,18 +499,26 @@ public static class TargetRepair
 
                 if (targetOnlyDestinations.TryGetValue(path, out var destination))
                 {
-                    var blocked = tracked.Contains(destination) || target.ContainsKey(destination) ||
-                        plannedDestinations.ContainsKey(destination);
-                    var parent = Path.GetDirectoryName(destination);
-                    while (!blocked && !string.IsNullOrEmpty(parent))
+                    bool IsTargetOnlyBlocked(string candidate)
                     {
-                        blocked = target.TryGetValue(parent, out var existingParent) &&
-                            existingParent.Kind != EntryKind.Directory;
-                        parent = Path.GetDirectoryName(parent);
+                        if (tracked.Contains(candidate) || target.ContainsKey(candidate) ||
+                            plannedDestinations.ContainsKey(candidate))
+                            return true;
+                        var parent = Path.GetDirectoryName(candidate);
+                        while (!string.IsNullOrEmpty(parent))
+                        {
+                            if (target.TryGetValue(parent, out var existingParent) &&
+                                existingParent.Kind != EntryKind.Directory)
+                                return true;
+                            parent = Path.GetDirectoryName(parent);
+                        }
+                        return false;
                     }
-                    if (blocked)
+                    if (IsTargetOnlyBlocked(destination) &&
+                        (source.ContainsKey(path) ||
+                         !TryFindUniqueShortPath(targetRoot, destination, limit, IsTargetOnlyBlocked, out destination!)))
                     {
-                        plan.Rows.Add(new Row(path, destination, "conflict",
+                        plan.Rows.Add(new Row(path, destination ?? targetOnlyDestinations[path], "conflict",
                             "Target-only destination is already occupied or reserved"));
                         continue;
                     }
@@ -475,7 +551,7 @@ public static class TargetRepair
             {
                 plannedRemovedFiles ??= plan.Work.Where(w => w.State.Kind == EntryKind.File &&
                     w.Row.Action is "move" or "move-retained" or "move-target-only" or "recycle-duplicate" or
-                        "recycle-duplicate-state" or "recycle-duplicate-untracked")
+                        "recycle-duplicate-state" or "recycle-duplicate-untracked" or "recycle-duplicate-retained")
                     .Select(w => w.Row.OldPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 if (remainingDirectories is null)
                 {
@@ -539,8 +615,13 @@ public static class TargetRepair
                 progress?.Report(new RepairProgress("apply", done, total));
         }
 
-        foreach (var (row, source, recorded) in plan.Work.Where(w => w.State.Kind == EntryKind.File &&
-                     (plan.IncludeDuplicateCleanup || !IsCleanupAction(w.Row.Action))))
+        // Execute moves and state updates first so canonical copies are in place before any
+        // opt-in duplicate recycling verifies and removes duplicates.
+        var orderedFileWork = plan.Work.Where(w => w.State.Kind == EntryKind.File &&
+                     (plan.IncludeDuplicateCleanup || !IsCleanupAction(w.Row.Action)))
+            .OrderBy(w => IsCleanupAction(w.Row.Action) ? 1 : 0);
+
+        foreach (var (row, source, recorded) in orderedFileWork)
         {
             var oldFull = Path.Combine(plan.TargetRoot, row.OldPath);
             var newFull = Path.Combine(plan.TargetRoot, row.NewPath);
@@ -588,6 +669,27 @@ public static class TargetRepair
                     else
                         store.RelocateTarget(plan.Pair, row.OldPath, row.NewPath, source);
                 }
+            }
+            else if (row.Action == "recycle-duplicate-retained")
+            {
+                // Retained (LocalModified) duplicate of an Active canonical copy: recheck metadata
+                // and verify byte-for-byte content equality before sending to the Recycle Bin.
+                var old = new FileInfo(FsPath(oldFull));
+                var newer = new FileInfo(FsPath(newFull));
+                if (!Matches(old, recorded) || !newer.Exists || old.Length != newer.Length)
+                    throw new IOException($"Repair retained duplicate changed after planning: {oldFull}");
+                var isPlaceholder = CloudFiles.IsPlaceholder(old.Attributes) || CloudFiles.IsPlaceholder(newer.Attributes);
+                if (isPlaceholder)
+                {
+                    if (Math.Abs((old.LastWriteTimeUtc - newer.LastWriteTimeUtc).TotalSeconds) > 2)
+                        throw new IOException($"Cannot verify cloud placeholder duplicate without hydration: {oldFull}");
+                }
+                else if (!FilesHaveIdenticalContent(FsPath(oldFull), FsPath(newFull)))
+                {
+                    throw new IOException($"Retained duplicate content differs from canonical copy: {oldFull}");
+                }
+                RecycleLongPath(plan.TargetRoot, oldFull, directory: false);
+                store.Delete(plan.Pair, new[] { row.OldPath });
             }
             else if (row.Action == "drop-stale-state")
                 store.Delete(plan.Pair, new[] { row.OldPath });
@@ -959,6 +1061,75 @@ public static class TargetRepair
         return (size, path.Count(c => c is '\\' or '/') + 1,
             Path.GetExtension(name).ToLowerInvariant(),
             name[..Math.Min(3, name.Length)].ToLowerInvariant());
+    }
+
+    private static bool TryFindUniqueShortPath(string targetRoot, string desiredRelativePath, int limit,
+        Func<string, bool> isOccupied, out string uniqueRelativePath)
+    {
+        uniqueRelativePath = desiredRelativePath;
+        var dir = Path.GetDirectoryName(desiredRelativePath) ?? "";
+        var fileName = Path.GetFileName(desiredRelativePath);
+        var ext = Path.GetExtension(fileName);
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        var parentFull = string.IsNullOrEmpty(dir) ? targetRoot.TrimEnd('\\', '/') : Path.Combine(targetRoot, dir);
+        var maxNameChars = limit - parentFull.Length - 1;
+        if (maxNameChars <= ext.Length + 4) return false;
+
+        for (var n = 2; n <= 999; n++)
+        {
+            var suffix = $" ({n})";
+            var maxStemChars = maxNameChars - ext.Length - suffix.Length;
+            if (maxStemChars < 1) return false;
+
+            var trimmedStem = stem.Length > maxStemChars ? stem[..maxStemChars] : stem;
+            var maxStemBytes = PathShortener.MaxSegmentUtf8Bytes -
+                Encoding.UTF8.GetByteCount(suffix) - Encoding.UTF8.GetByteCount(ext);
+            if (maxStemBytes < 1) return false;
+
+            trimmedStem = PathShortener.TruncateToUtf8Bytes(trimmedStem, maxStemBytes).TrimEnd(' ', '.');
+            if (trimmedStem.Length == 0) trimmedStem = "_";
+
+            var candidateName = trimmedStem + suffix + ext;
+            if (candidateName.EndsWith('.') || candidateName.EndsWith(' ')) continue;
+            var candidate = string.IsNullOrEmpty(dir) ? candidateName : Path.Combine(dir, candidateName);
+            if (Path.Combine(targetRoot, candidate).Length > limit || PathShortener.HasInvalidOrLongSegment(candidate))
+                continue;
+            if (!isOccupied(candidate))
+            {
+                uniqueRelativePath = candidate;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool FilesHaveIdenticalContent(string pathA, string pathB)
+    {
+        using var a = new FileStream(pathA, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536);
+        using var b = new FileStream(pathB, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536);
+        if (a.Length != b.Length) return false;
+        var bufA = new byte[65536];
+        var bufB = new byte[65536];
+        while (true)
+        {
+            var readA = ReadFull(a, bufA);
+            var readB = ReadFull(b, bufB);
+            if (readA != readB) return false;
+            if (readA == 0) return true;
+            if (!bufA.AsSpan(0, readA).SequenceEqual(bufB.AsSpan(0, readB))) return false;
+        }
+    }
+
+    private static int ReadFull(Stream stream, byte[] buffer)
+    {
+        var total = 0;
+        while (total < buffer.Length)
+        {
+            var n = stream.Read(buffer, total, buffer.Length - total);
+            if (n == 0) break;
+            total += n;
+        }
+        return total;
     }
 
     private static bool Matches(ScanEntry actual, StateEntry recorded) =>

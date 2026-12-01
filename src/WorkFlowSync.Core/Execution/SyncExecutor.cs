@@ -569,7 +569,7 @@ public sealed class SyncExecutor
             tmp = Path.Combine(dir, $".~wfs-recovery-{Guid.NewGuid():N}.tmp");
         try
         {
-            for (var attempt = 0; attempt < 6; attempt++)
+            for (var attempt = 0; attempt < 8; attempt++)
             {
                 try
                 {
@@ -577,9 +577,9 @@ public sealed class SyncExecutor
                     File.Copy(src, tmp, overwrite: !neverOverwrite);
                     break;
                 }
-                catch (Exception ex) when (ex is IOException or DirectoryNotFoundException && attempt < 5)
+                catch (Exception ex) when (ex is IOException or DirectoryNotFoundException && attempt < 7)
                 {
-                    Thread.Sleep(50 * (attempt + 1));
+                    Thread.Sleep(Math.Min(2000, 100 * (attempt + 1) * (attempt + 1)));
                 }
             }
 
@@ -600,16 +600,19 @@ public sealed class SyncExecutor
                 try { File.SetLastWriteTimeUtc(tmp, mt.UtcDateTime); } catch { /* best effort */ }
             }
 
-            for (var attempt = 0; attempt < 6; attempt++)
+            // Cloud drive clients (e.g. Google Drive for Desktop) may briefly lock or finalize
+            // large newly-written .wfs-tmp files before allowing rename.
+            int[] moveDelaysMs = { 100, 200, 350, 500, 750, 1000, 1250, 1500, 2000, 2500, 3000 };
+            for (var attempt = 0; attempt <= moveDelaysMs.Length; attempt++)
             {
                 try
                 {
                     File.Move(tmp, dst, overwrite: !neverOverwrite);
                     break;
                 }
-                catch (Exception ex) when (ex is IOException or FileNotFoundException && attempt < 5)
+                catch (Exception ex) when (ex is IOException or FileNotFoundException && attempt < moveDelaysMs.Length)
                 {
-                    Thread.Sleep(50 * (attempt + 1));
+                    Thread.Sleep(moveDelaysMs[attempt]);
                 }
             }
         }

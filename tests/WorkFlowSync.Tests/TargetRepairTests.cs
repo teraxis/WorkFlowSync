@@ -916,4 +916,138 @@ public sealed class TargetRepairTests : IDisposable
         Assert.Contains(plan.Rows, r => r.Action == "recycle-cloud-duplicate" && r.OldPath == dup);
         Assert.Equal(0, plan.Conflicts);
     }
+
+    [Fact]
+    public void Retained_duplicate_of_active_canonical_copy_is_opt_in_recycled_after_content_check()
+    {
+        var targetRoot = Path.Combine(_root, "retained-twin");
+        Directory.CreateDirectory(targetRoot);
+        var original = new string('D', 80) + ".pdf";
+        var hashed = new string('D', 20) + "_#0ff57710.pdf";
+        var activeFull = Path.Combine(targetRoot, hashed);
+        var twinFull = Path.Combine(targetRoot, original);
+        File.WriteAllText(activeFull, "identical-pdf-bytes");
+        File.WriteAllText(twinFull, "identical-pdf-bytes");
+        var activeTime = new DateTime(2026, 10, 29, 15, 0, 0, DateTimeKind.Utc);
+        var twinTime = new DateTime(2026, 10, 26, 17, 0, 0, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(activeFull, activeTime);
+        File.SetLastWriteTimeUtc(twinFull, twinTime);
+
+        var source = new Dictionary<string, ScanEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [original] = new() { RelativePath = original, Kind = EntryKind.File, Size = 19, MtimeUtc = twinTime }
+        };
+        var target = new Dictionary<string, ScanEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [hashed] = new() { RelativePath = hashed, Kind = EntryKind.File, Size = 19, MtimeUtc = activeTime },
+            [original] = new() { RelativePath = original, Kind = EntryKind.File, Size = 19, MtimeUtc = twinTime }
+        };
+        using var store = new StateStore(Path.Combine(_root, "retained-twin.db"));
+        store.Upsert(new[]
+        {
+            new StateEntry
+            {
+                PairName = "pair", RelativePath = hashed, TargetPath = hashed, RemoteId = original,
+                Kind = EntryKind.File, Status = EntryStatus.Active, FirstSeenUtc = twinTime,
+                CopiedSize = 19, CopiedMtimeUtc = activeTime
+            },
+            new StateEntry
+            {
+                PairName = "pair", RelativePath = original, TargetPath = original, RemoteId = null,
+                Kind = EntryKind.File, Status = EntryStatus.LocalModified, FirstSeenUtc = twinTime,
+                CopiedSize = 19, CopiedMtimeUtc = twinTime
+            }
+        });
+
+        var plan = TargetRepair.Build("pair", targetRoot, targetRoot.Length + 45, source, target, store.Load("pair"));
+        Assert.Equal(0, plan.Conflicts);
+        var moveRow = Assert.Single(plan.Rows, r => r.Action == "move" && r.OldPath == hashed);
+        Assert.Single(plan.Rows, r => r.Action == "recycle-duplicate-retained" && r.OldPath == original);
+        Assert.Equal(1, plan.RecycleFiles);
+
+        plan.IncludeDuplicateCleanup = true;
+        TargetRepair.Execute(plan, store);
+
+        Assert.False(File.Exists(activeFull));
+        Assert.False(File.Exists(twinFull));
+        Assert.True(File.Exists(Path.Combine(targetRoot, moveRow.NewPath)));
+        var remaining = Assert.Single(store.Load("pair").Values);
+        Assert.Equal(EntryStatus.Active, remaining.Status);
+        Assert.Equal(moveRow.NewPath, remaining.RelativePath);
+    }
+
+    [Fact]
+    public void Retained_duplicate_with_different_content_same_size_is_not_recycled()
+    {
+        var targetRoot = Path.Combine(_root, "retained-diff");
+        Directory.CreateDirectory(targetRoot);
+        var original = new string('E', 80) + ".pdf";
+        var hashed = new string('E', 20) + "_#12345678.pdf";
+        var activeFull = Path.Combine(targetRoot, hashed);
+        var twinFull = Path.Combine(targetRoot, original);
+        File.WriteAllText(activeFull, "content-version-AAA");
+        File.WriteAllText(twinFull, "content-version-BBB");
+        var activeTime = new DateTime(2026, 10, 29, 15, 0, 0, DateTimeKind.Utc);
+        var twinTime = new DateTime(2026, 10, 26, 17, 0, 0, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(activeFull, activeTime);
+        File.SetLastWriteTimeUtc(twinFull, twinTime);
+
+        var source = new Dictionary<string, ScanEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [original] = new() { RelativePath = original, Kind = EntryKind.File, Size = 19, MtimeUtc = twinTime }
+        };
+        var target = new Dictionary<string, ScanEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [hashed] = new() { RelativePath = hashed, Kind = EntryKind.File, Size = 19, MtimeUtc = activeTime },
+            [original] = new() { RelativePath = original, Kind = EntryKind.File, Size = 19, MtimeUtc = twinTime }
+        };
+        using var store = new StateStore(Path.Combine(_root, "retained-diff.db"));
+        store.Upsert(new[]
+        {
+            new StateEntry
+            {
+                PairName = "pair", RelativePath = hashed, TargetPath = hashed, RemoteId = original,
+                Kind = EntryKind.File, Status = EntryStatus.Active, FirstSeenUtc = twinTime,
+                CopiedSize = 19, CopiedMtimeUtc = activeTime
+            },
+            new StateEntry
+            {
+                PairName = "pair", RelativePath = original, TargetPath = original, RemoteId = null,
+                Kind = EntryKind.File, Status = EntryStatus.LocalModified, FirstSeenUtc = twinTime,
+                CopiedSize = 19, CopiedMtimeUtc = twinTime
+            }
+        });
+
+        var plan = TargetRepair.Build("pair", targetRoot, targetRoot.Length + 45, source, target, store.Load("pair"));
+        plan.IncludeDuplicateCleanup = true;
+        Assert.Throws<IOException>(() => TargetRepair.Execute(plan, store));
+        Assert.True(File.Exists(twinFull));
+    }
+
+    [Fact]
+    public void Target_only_file_not_in_source_resolves_short_name_collision_with_numeric_suffix()
+    {
+        var targetRoot = Path.Combine(_root, "target-only-collision");
+        Directory.CreateDirectory(targetRoot);
+        var limit = targetRoot.Length + 40;
+        var longOnly = new string('T', 70) + " (2).pdf";
+        var existingShort = PathShortener.ShortenFilePath(targetRoot, longOnly, limit);
+        var now = DateTimeOffset.UtcNow;
+
+        var target = new Dictionary<string, ScanEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [existingShort] = new() { RelativePath = existingShort, Kind = EntryKind.File, Size = 10, MtimeUtc = now },
+            [longOnly] = new() { RelativePath = longOnly, Kind = EntryKind.File, Size = 20, MtimeUtc = now }
+        };
+
+        var plan = TargetRepair.Build("pair", targetRoot, limit,
+            new Dictionary<string, ScanEntry>(StringComparer.OrdinalIgnoreCase), target,
+            new Dictionary<string, StateEntry>(StringComparer.OrdinalIgnoreCase));
+
+        Assert.Equal(0, plan.Conflicts);
+        var row = Assert.Single(plan.Rows, r => r.Action == "move-target-only" && r.OldPath == longOnly);
+        Assert.NotEqual(existingShort, row.NewPath);
+        Assert.Contains("(2)", row.NewPath);
+        Assert.True(Path.Combine(targetRoot, row.NewPath).Length <= limit);
+    }
 }
