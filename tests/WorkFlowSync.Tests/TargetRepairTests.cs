@@ -1050,4 +1050,47 @@ public sealed class TargetRepairTests : IDisposable
         Assert.Contains("(2)", row.NewPath);
         Assert.True(Path.Combine(targetRoot, row.NewPath).Length <= limit);
     }
+
+    [Fact]
+    public void Already_short_non_hashed_collision_entry_stays_in_place_without_conflict()
+    {
+        var targetRoot = Path.Combine(_root, "stable-collision");
+        Directory.CreateDirectory(targetRoot);
+        var limit = targetRoot.Length + 40;
+        var baseSource = new string('K', 34) + ".p7s";
+        var siblingSource = new string('K', 34) + " (2).p7s";
+        var resolvedTarget = new string('K', 26) + " (3).p7s";
+        var now = DateTimeOffset.UtcNow;
+
+        var source = new Dictionary<string, ScanEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [baseSource] = new() { RelativePath = baseSource, Kind = EntryKind.File, Size = 100, MtimeUtc = now },
+            [siblingSource] = new() { RelativePath = siblingSource, Kind = EntryKind.File, Size = 100, MtimeUtc = now }
+        };
+        var target = new Dictionary<string, ScanEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [baseSource] = new() { RelativePath = baseSource, Kind = EntryKind.File, Size = 100, MtimeUtc = now },
+            [resolvedTarget] = new() { RelativePath = resolvedTarget, Kind = EntryKind.File, Size = 100, MtimeUtc = now.AddMinutes(5) }
+        };
+        var state = new Dictionary<string, StateEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [baseSource] = new()
+            {
+                PairName = "pair", RelativePath = baseSource, TargetPath = baseSource,
+                Kind = EntryKind.File, Status = EntryStatus.Active, FirstSeenUtc = now,
+                CopiedSize = 100, CopiedMtimeUtc = now
+            },
+            [resolvedTarget] = new()
+            {
+                PairName = "pair", RelativePath = resolvedTarget, TargetPath = resolvedTarget, RemoteId = siblingSource,
+                Kind = EntryKind.File, Status = EntryStatus.Active, FirstSeenUtc = now,
+                CopiedSize = 100, CopiedMtimeUtc = now
+            }
+        };
+
+        var plan = TargetRepair.Build("pair", targetRoot, limit, source, target, state);
+
+        Assert.Equal(0, plan.Conflicts);
+        Assert.DoesNotContain(plan.Rows, r => r.OldPath == resolvedTarget);
+    }
 }

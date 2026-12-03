@@ -335,6 +335,15 @@ public static class TargetRepair
                 string.Equals(destinationOwner.RemoteId ?? destinationOwner.RelativePath, sourcePath, StringComparison.OrdinalIgnoreCase);
             if (destinationOwner is not null && !sameOwner)
             {
+                // If this entry already has a valid short non-hashed target path on disk, keep it
+                // in place instead of failing or repeatedly incrementing numeric suffixes.
+                if (entry.Kind == EntryKind.File && observedOld is not null && !NeedsShortening(oldPath) &&
+                    !Regex.IsMatch(oldPath, @"_#[0-9a-f]{4,64}(?:\.|\\|$)", RegexOptions.IgnoreCase))
+                {
+                    plannedDestinations[oldPath] = entry;
+                    plannedBySource[sourcePath] = (oldPath, entry);
+                    continue;
+                }
                 if (entry.Kind == EntryKind.File && observedOld is not null && Matches(observedOld, entry) &&
                     TryFindUniqueShortPath(targetRoot, newPath, limit,
                         candidate => target.ContainsKey(candidate) ||

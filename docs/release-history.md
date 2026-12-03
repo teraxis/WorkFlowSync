@@ -4,6 +4,12 @@ This is the immutable archive of published user-facing changes. During a release
 entries from `docs/pending-release-notes.md` under a new `vX.Y.Z (YYYY-MM-DD)` heading, omit empty
 sections, and reset the pending file for the next cycle.
 
+## v0.3.29 (2026-12-03)
+
+### Виправлено
+
+- Виправлено повторний конфлікт «Canonical destination belongs to another source» під час ремонту довгих шляхів для файлів, які вже раніше отримали валідне коротке нехешоване ім'я (наприклад, із суфіксом `(3)`).
+
 ## v0.3.28 (2026-12-01)
 
 ### Виправлено
