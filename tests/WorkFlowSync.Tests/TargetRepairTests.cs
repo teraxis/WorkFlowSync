@@ -1093,4 +1093,33 @@ public sealed class TargetRepairTests : IDisposable
         Assert.Equal(0, plan.Conflicts);
         Assert.DoesNotContain(plan.Rows, r => r.OldPath == resolvedTarget);
     }
+
+    [Fact]
+    public void Empty_hashed_directory_containing_desktop_ini_is_recycled_without_extended_prefix_error()
+    {
+        var targetRoot = Path.Combine(_root, "empty-desktop-ini");
+        var hashedDir = "folder_#994557";
+        var fullDir = Path.Combine(targetRoot, hashedDir);
+        Directory.CreateDirectory(fullDir);
+        File.WriteAllText(Path.Combine(fullDir, "desktop.ini"), "[.ShellClassInfo]\r\n");
+
+        var now = DateTimeOffset.UtcNow;
+        var target = new Dictionary<string, ScanEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [hashedDir] = new() { RelativePath = hashedDir, Kind = EntryKind.Directory, MtimeUtc = now }
+        };
+        using var store = new StateStore(Path.Combine(_root, "empty-desktop-ini.db"));
+        store.SetMeta("repair_required:pair", "1");
+
+        var plan = TargetRepair.Build("pair", targetRoot, 240,
+            new Dictionary<string, ScanEntry>(StringComparer.OrdinalIgnoreCase), target, store.Load("pair"));
+        Assert.Equal(0, plan.Conflicts);
+        Assert.Single(plan.Rows, r => r.Action == "recycle-empty-directory" && r.OldPath == hashedDir);
+
+        plan.IncludeDuplicateCleanup = true;
+        TargetRepair.Execute(plan, store);
+
+        Assert.False(Directory.Exists(fullDir));
+        Assert.Equal("0", store.GetMeta("repair_required:pair"));
+    }
 }

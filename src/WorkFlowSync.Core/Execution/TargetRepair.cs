@@ -1159,23 +1159,34 @@ public static class TargetRepair
             : @"\\?\" + fullPath;
     }
 
+    private static string StripExtendedPrefix(string path)
+    {
+        if (path.StartsWith(@"\\?\UNC\", StringComparison.Ordinal))
+            return @"\\" + path[8..];
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal))
+            return path[4..];
+        return path;
+    }
+
     private static void RecycleLongPath(string targetRoot, string oldPath, bool directory)
     {
-        // SHFileOperation is limited by MAX_PATH. Give it a short temporary name inside the same
-        // sync root, then roll back the rename if sending the item to the bin fails.
-        if (oldPath.Length < 259)
+        // SHFileOperation rejects \\?\ extended-length prefixes (returns 0x7C / DE_INVALIDFILES)
+        // and is limited by MAX_PATH. Strip the prefix first; if the normalized path still
+        // exceeds MAX_PATH, move it to a short temporary name inside the same sync root.
+        var normalized = StripExtendedPrefix(oldPath);
+        if (normalized.Length < 259)
         {
-            RecycleBin.Send(oldPath);
+            RecycleBin.Send(normalized);
             return;
         }
-        var temporary = Path.Combine(targetRoot, ".wfs-repair-" + Guid.NewGuid().ToString("N"));
-        if (directory) Directory.Move(FsPath(oldPath), FsPath(temporary));
-        else File.Move(FsPath(oldPath), FsPath(temporary));
+        var temporary = Path.Combine(StripExtendedPrefix(targetRoot), ".wfs-repair-" + Guid.NewGuid().ToString("N"));
+        if (directory) Directory.Move(FsPath(normalized), FsPath(temporary));
+        else File.Move(FsPath(normalized), FsPath(temporary));
         try { RecycleBin.Send(temporary); }
         catch
         {
-            if (directory) Directory.Move(FsPath(temporary), FsPath(oldPath));
-            else File.Move(FsPath(temporary), FsPath(oldPath));
+            if (directory) Directory.Move(FsPath(temporary), FsPath(normalized));
+            else File.Move(FsPath(temporary), FsPath(normalized));
             throw;
         }
     }
